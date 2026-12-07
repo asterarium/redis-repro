@@ -590,15 +590,26 @@ class ReproHarness:
 
     def bootstrap_production_slb_cluster(self, scenario_dir: Path) -> dict[str, Any]:
         """Reproduce production cluster state: build with real IPs first (all 16384 slots saved
-        into nodes-*.conf), then switch cluster-announce-ip to SLB VIP and restart all nodes."""
+        into nodes-*.conf), then switch cluster-announce-ip to SLB VIP and ensure all peers in
+        nodes-*.conf use SLB VIP before starting the test scenario."""
         slb_check = self.bootstrap_cluster(scenario_dir, announce_mode="real_ip", write_keys=True)
         time.sleep(2.0)
 
-        log("Switching all 6 configs to cluster-announce-ip=SLB and restarting (preserving nodes.conf) ...")
+        log("Switching all 6 configs to cluster-announce-ip=SLB and restarting (preserving slots in nodes.conf) ...")
+        for port in ALL_PORTS:
+            self.stop_node(port)
         for port in ALL_PORTS:
             self.write_redis_conf(scenario_dir, port, announce_ip=SLB_IP)
+            # Normalize peer IPs in persisted nodes-*.conf to SLB_IP so S3-S6 deterministically
+            # start in the pure SLB-announced state without a real-IP migration timing race.
+            conf_file = scenario_dir / "data" / str(port) / f"nodes-{port}.conf"
+            if conf_file.exists():
+                content = conf_file.read_text(encoding="utf-8")
+                for host_ip in HOSTS.values():
+                    content = content.replace(f" {host_ip}:", f" {SLB_IP}:")
+                conf_file.write_text(content, encoding="utf-8")
         for port in ALL_PORTS:
-            self.restart_node(port)
+            self.start_existing_node(port)
         for port in ALL_PORTS:
             self.wait_node_ready(port)
 
