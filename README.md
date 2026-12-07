@@ -34,8 +34,8 @@
 
 测试脚本 [repro_runner.py](scripts/repro_runner.py) 按场景编号执行，每个场景使用独立目录并自动保存全部节点日志与 `nodes-*.conf` 文件：
 
-- `S1_direct_slb_baseline`：直接使用 SLB 地址作为 `cluster-announce-ip` 组建集群，等待超过 `cluster-node-timeout` 后检查各节点 `cluster_state` 及同机节点间是否出现 `fail?`（`PFAIL`）与 `disconnected`。
-- `S2_real_ip_then_switch_slb`：先不配置 `cluster-announce-ip` 以真实主机 IP 组建健康集群，再改为配置 SLB 虚拟 IP 并重启全部节点（保留 `nodes-*.conf`），验证集群总线迁移至 SLB 后同机连接是否中断及故障转移是否仍然失败。
+- `S1_direct_slb_baseline`：直接使用 SLB 地址作为 `cluster-announce-ip` 从零组建集群，观察同机从节点因无法接收同机主节点的直接 `PING`/`PONG` 槽位位图而停留在不完整槽位与 `cluster_state:fail` 的现象，同时记录同机 `fail?`（`PFAIL`）。
+- `S2_real_ip_then_switch_slb`：先不配置 `cluster-announce-ip` 以真实主机 IP 组建健康集群，再改为配置 SLB 虚拟 IP 并重启全部节点（保留 `nodes-*.conf`），验证集群总线迁移至 SLB 后同机连接是否中断及故障转移是否仍然失败。后续 `S3–S6` 均采用此方式初始化，以还原“全节点 `cluster_state:ok` 且持有完整 16384 槽位但同机总线不通”的线上运行态。
 - `S3_separate_service_outage_and_recovery`：还原手动分别重启单机主从服务的过程。先仅停止主节点 `6385`（保持 `6386` 运行）超过 `cluster-node-timeout`，观察 `6382` 选票不足与 `6386` 将 `6385` 标记为 `fail`；随后启动 `6385` 并等待超过 `FAIL` 撤销时间窗口（`2 * cluster-node-timeout + 10s`），检查其余 5 节点与 `6386` 的状态差异；最后再单独重启 `6386`（保留 `nodes-6386.conf`）并再次观察。
 - `S4_both_stopped_staggered_start`：同时停止 `6385` 与 `6386` 超过 `cluster-node-timeout`，分别验证两种恢复顺序：`S4a` 先启动 `6386` 再启动 `6385`，以及 `S4b` 先启动 `6385` 并等待 `FAIL` 撤销后再启动 `6386`。
 - `S5_full_cluster_restart_after_incident`：在 `6385` 故障且 `6386` 已持久化 `fail` 标志后，保留 `nodes-*.conf` 分别执行全集群同时重启（`S5a`）与按主机顺序滚动重启（`S5b`），检查 `6386` 是否仍然认为 `6385` 不可用。

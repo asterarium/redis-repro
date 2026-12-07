@@ -136,6 +136,7 @@ class ReproHarness:
         self.node_ids: dict[int, str] = {}
         self.id_to_port: dict[str, int] = {}
         self.redis_version_actual: str = "unknown"
+        self.redis_version_tuple: tuple[int, ...] = (0, 0, 0)
         self.current_scenario_dir: Path | None = None
 
     def ensure_images(self) -> None:
@@ -146,6 +147,15 @@ class ReproHarness:
         )
         log(f"Pulling Redis image {self.redis_image} ...")
         run_cmd(["docker", "pull", self.redis_image], timeout=180.0)
+        ver_res = run_cmd(
+            ["docker", "run", "--rm", "--entrypoint", "redis-server", self.redis_image, "--version"],
+            timeout=30.0,
+        )
+        m = re.search(r"v=(\d+)\.(\d+)\.(\d+)", ver_res.stdout)
+        if m:
+            self.redis_version_tuple = tuple(int(g) for g in m.groups())
+            self.redis_version_actual = ".".join(m.groups())
+            log(f"Detected Redis version: {self.redis_version_actual}")
 
     def cleanup_docker(self) -> None:
         containers = [
@@ -312,6 +322,9 @@ class ReproHarness:
             f"cluster-config-file nodes-{spec.port}.conf",
             f"cluster-node-timeout {self.node_timeout_ms}",
         ]
+        # Redis 8.12+ enforces cluster-bus-port-protected-mode when tls-cluster is disabled.
+        if self.redis_version_tuple >= (8, 12, 0):
+            lines.append("cluster-bus-port-protected-mode no")
         if announce_ip:
             lines.append(f"cluster-announce-ip {announce_ip}")
             if include_announce_ports:
@@ -464,6 +477,7 @@ class ReproHarness:
         *,
         announce_mode: str,  # "slb" | "real_ip" | "direct_ip"
         write_keys: bool = True,
+        require_all_ok: bool = True,
     ) -> dict[str, Any]:
         for port in ALL_PORTS:
             spec = NODES[port]
@@ -545,12 +559,14 @@ class ReproHarness:
             master_id = self.node_ids[spec.master_port]
             self.redis_cli(spec.host_ip, spec.port, "CLUSTER", "REPLICATE", master_id)
 
-        # Wait until all 6 nodes are cluster_state:ok and all 3 replicas have master_link_status:up.
+        # Wait until cluster converges: in direct SLB mode without hairpin, slaves cannot
+        # receive myslots bitmaps directly from their same-host master, so allow require_all_ok=False.
         deadline = time.monotonic() + 30.0
         while time.monotonic() < deadline:
-            states_ok = all(self.get_cluster_info(p).get("cluster_state") == "ok" for p in ALL_PORTS)
+            masters_ok = all(self.get_cluster_info(p).get("cluster_state") == "ok" for p in MASTER_PORTS)
+            all_ok = all(self.get_cluster_info(p).get("cluster_state") == "ok" for p in ALL_PORTS)
             repl_ok = all(self.get_repl_info(p).get("master_link_status") == "up" for p in SLAVE_PORTS)
-            if states_ok and repl_ok:
+            if repl_ok and (all_ok if require_all_ok else masters_ok):
                 break
             time.sleep(0.5)
         else:
@@ -569,6 +585,33 @@ class ReproHarness:
                     cluster=True,
                 )
             time.sleep(2.0)
+
+        return slb_check
+
+    def bootstrap_production_slb_cluster(self, scenario_dir: Path) -> dict[str, Any]:
+        """Reproduce production cluster state: build with real IPs first (all 16384 slots saved
+        into nodes-*.conf), then switch cluster-announce-ip to SLB VIP and restart all nodes."""
+        slb_check = self.bootstrap_cluster(scenario_dir, announce_mode="real_ip", write_keys=True)
+        time.sleep(2.0)
+
+        log("Switching all 6 configs to cluster-announce-ip=SLB and restarting (preserving nodes.conf) ...")
+        for port in ALL_PORTS:
+            self.write_redis_conf(scenario_dir, port, announce_ip=SLB_IP)
+        for port in ALL_PORTS:
+            self.restart_node(port)
+        for port in ALL_PORTS:
+            self.wait_node_ready(port)
+
+        deadline = time.monotonic() + 30.0
+        while time.monotonic() < deadline:
+            states_ok = all(self.get_cluster_info(p).get("cluster_state") == "ok" for p in ALL_PORTS)
+            repl_ok = all(self.get_repl_info(p).get("master_link_status") == "up" for p in SLAVE_PORTS)
+            if states_ok and repl_ok:
+                break
+            time.sleep(0.5)
+        else:
+            snap = self.snapshot_cluster("slb_switch_timeout")
+            raise RuntimeError(f"Cluster did not recover after SLB announce switch:\n{json.dumps(snap, indent=2)}")
 
         return slb_check
 
@@ -759,19 +802,29 @@ class ReproHarness:
         log(f"=== Running {name} (redis={self.redis_image}, slb_mode={self.slb_mode}) ===")
         sdir = self.setup_infra(name, self.slb_mode)
         try:
-            slb_check = self.bootstrap_cluster(sdir, announce_mode="slb")
+            slb_check = self.bootstrap_cluster(
+                sdir,
+                announce_mode="slb",
+                write_keys=False,
+                require_all_ok=False,
+            )
             log(f"Waiting {self.t_pfail_wait:.1f}s for PFAIL stabilization ...")
             time.sleep(self.t_pfail_wait)
             snap = self.snapshot_cluster("after_pfail_window")
+            slaves_slots = {
+                str(p): snap["nodes_view"].get(str(p), {}).get("cluster_slots_ok", "?")
+                for p in SLAVE_PORTS
+            }
             return {
                 "scenario": name,
                 "slb_check": slb_check,
                 "checkpoints": {"baseline": snap},
                 "summary": {
-                    "all_nodes_cluster_ok": snap["all_ok"],
+                    "masters_cluster_ok": all(snap["cluster_states"][str(p)] == "ok" for p in MASTER_PORTS),
+                    "slaves_cluster_ok": all(snap["cluster_states"][str(p)] == "ok" for p in SLAVE_PORTS),
+                    "slaves_slots_ok": slaves_slots,
                     "same_host_pfail_count": len(snap["same_host_pfail"]),
                     "same_host_fail_count": len(snap["same_host_fail"]),
-                    "same_host_disconnected_count": len(snap["same_host_disconnected"]),
                     "n6386_view_of_6385_flags": (snap["n6386_view_of_6385"] or {}).get("flags", []),
                 },
             }
@@ -839,7 +892,7 @@ class ReproHarness:
         log(f"=== Running {name} (redis={self.redis_image}, slb_mode={self.slb_mode}) ===")
         sdir = self.setup_infra(name, self.slb_mode)
         try:
-            slb_check = self.bootstrap_cluster(sdir, announce_mode="slb")
+            slb_check = self.bootstrap_production_slb_cluster(sdir)
             time.sleep(self.t_pfail_wait)
             snap_init = self.snapshot_cluster("initial_slb")
 
@@ -907,7 +960,7 @@ class ReproHarness:
         # Sub-case 4a: 6386 starts BEFORE 6385
         sdir_a = self.setup_infra(f"{name}_6386_first", self.slb_mode)
         try:
-            self.bootstrap_cluster(sdir_a, announce_mode="slb")
+            self.bootstrap_production_slb_cluster(sdir_a)
             time.sleep(self.t_pfail_wait)
             log(f"Sub-case 4a: Stopping BOTH 6385 and 6386; waiting {self.t_fail_wait:.1f}s ...")
             self.stop_node(6385)
@@ -933,7 +986,7 @@ class ReproHarness:
         # Sub-case 4b: 6385 starts BEFORE 6386
         sdir_b = self.setup_infra(f"{name}_6385_first", self.slb_mode)
         try:
-            self.bootstrap_cluster(sdir_b, announce_mode="slb")
+            self.bootstrap_production_slb_cluster(sdir_b)
             time.sleep(self.t_pfail_wait)
             log(f"Sub-case 4b: Stopping BOTH 6385 and 6386; waiting {self.t_fail_wait:.1f}s ...")
             self.stop_node(6385)
@@ -986,7 +1039,7 @@ class ReproHarness:
         # Sub-case 5a: Simultaneous full cluster restart (independent clean incident).
         sdir_a = self.setup_infra(f"{name}_simultaneous", self.slb_mode)
         try:
-            self.bootstrap_cluster(sdir_a, announce_mode="slb")
+            self.bootstrap_production_slb_cluster(sdir_a)
             time.sleep(self.t_pfail_wait)
 
             log(f"Sub-case 5a: Triggering incident (stopping 6385 for {self.t_fail_wait:.1f}s while 6386 is up) ...")
@@ -1011,7 +1064,7 @@ class ReproHarness:
         # Sub-case 5b: Rolling host-by-host restart (independent clean incident).
         sdir_b = self.setup_infra(f"{name}_rolling", self.slb_mode)
         try:
-            self.bootstrap_cluster(sdir_b, announce_mode="slb")
+            self.bootstrap_production_slb_cluster(sdir_b)
             time.sleep(self.t_pfail_wait)
 
             log(f"Sub-case 5b: Triggering incident (stopping 6385 for {self.t_fail_wait:.1f}s while 6386 is up) ...")
@@ -1068,7 +1121,7 @@ class ReproHarness:
         log(f"=== Running {name} (redis={self.redis_image}, slb_mode={self.slb_mode}) ===")
         sdir = self.setup_infra(name, self.slb_mode)
         try:
-            self.bootstrap_cluster(sdir, announce_mode="slb")
+            self.bootstrap_production_slb_cluster(sdir)
             time.sleep(self.t_pfail_wait)
 
             log("Quickly restarting master 6385 (< node-timeout) ...")

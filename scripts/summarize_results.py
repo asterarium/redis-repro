@@ -103,7 +103,7 @@ def build_markdown(reports: list[dict[str, Any]]) -> str:
     lines.append("## 2. SLB 无环回测试矩阵（S1–S6）")
     lines.append("")
     lines.append(
-        "| Redis 版本 | SLB 模式 | S1 基线（全 ok / 同机 PFAIL） | S2 真实 IP 切 SLB 故障转移 | "
+        "| Redis 版本 | SLB 模式 | S1 直接 SLB 建群（主 / 从 / 同机 PFAIL） | S2 真实 IP 切 SLB 故障转移 | "
         "S3 停止 6385 故障转移 | S3b 启动 6385 后 6386 视角（状态 / 6385 标志） | S3c 重启 6386 后 6386 视角 | "
         "S4a 先启动 6386 | S4b 先启动 6385 | S5a 全集群同时重启 | S5b 全集群滚动重启 | S6 快速分别重启 |"
     )
@@ -120,7 +120,9 @@ def build_markdown(reports: list[dict[str, Any]]) -> str:
         s6 = sc.get("S6", {}).get("summary", {})
 
         c_s1 = (
-            f"{fmt_bool(s1.get('all_nodes_cluster_ok'), 'ok', 'fail')} / {s1.get('same_host_pfail_count', '-')}"
+            f"{fmt_bool(s1.get('masters_cluster_ok'), '主ok', '主fail')} / "
+            f"{fmt_bool(s1.get('slaves_cluster_ok'), '从ok', '从fail')} / "
+            f"{s1.get('same_host_pfail_count', '-')}"
             if s1
             else "-"
         )
