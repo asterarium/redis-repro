@@ -1,0 +1,142 @@
+name: Redis Cluster SLB Hairpin Repro
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      node_timeout_ms:
+        description: "cluster-node-timeout in milliseconds (default 5000; production uses 15000)"
+        required: false
+        default: "5000"
+        type: string
+      scenarios:
+        description: "Comma-separated scenarios for SLB no-hairpin jobs (S1..S6)"
+        required: false
+        default: "S1,S2,S3,S4,S5,S6"
+        type: string
+      slb_modes:
+        description: "Which SLB hairpin failure modes to run"
+        required: false
+        default: "both"
+        type: choice
+        options:
+          - both
+          - drop
+          - rst
+
+permissions:
+  contents: read
+
+jobs:
+  slb-repro:
+    name: "SLB ${{ matrix.slb_mode }} | Redis ${{ matrix.redis_version }}"
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        redis_version:
+          - "7.0-alpine"
+          - "7.2-alpine"
+          - "7.4-alpine"
+          - "8.0-alpine"
+          - "8.2-alpine"
+          - "8.6-alpine"
+          - "8.10-alpine"
+          - "8.12-alpine"
+        slb_mode:
+          - "drop"
+          - "rst"
+    if: ${{ (inputs.slb_modes || 'both') == 'both' || inputs.slb_modes == matrix.slb_mode }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Run reproduction scenarios
+        run: |
+          python3 scripts/repro_runner.py \
+            --redis-image "redis:${{ matrix.redis_version }}" \
+            --slb-mode "${{ matrix.slb_mode }}" \
+            --scenarios "${{ inputs.scenarios || 'S1,S2,S3,S4,S5,S6' }}" \
+            --node-timeout-ms "${{ inputs.node_timeout_ms || '5000' }}" \
+            --output-dir "results/${{ matrix.redis_version }}-${{ matrix.slb_mode }}"
+
+      - name: Upload results and logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: "repro-${{ matrix.redis_version }}-${{ matrix.slb_mode }}"
+          path: |
+            results/${{ matrix.redis_version }}-${{ matrix.slb_mode }}/result.json
+            results/${{ matrix.redis_version }}-${{ matrix.slb_mode }}/summary.md
+            results/${{ matrix.redis_version }}-${{ matrix.slb_mode }}/logs/
+          retention-days: 14
+
+  control-group:
+    name: "Control ${{ matrix.slb_mode }} | Redis ${{ matrix.redis_version }}"
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        redis_version:
+          - "7.0-alpine"
+          - "7.4-alpine"
+          - "8.2-alpine"
+          - "8.10-alpine"
+          - "8.12-alpine"
+        slb_mode:
+          - "hairpin_ok"
+          - "direct_ip"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Run control group failover verification
+        run: |
+          python3 scripts/repro_runner.py \
+            --redis-image "redis:${{ matrix.redis_version }}" \
+            --slb-mode "${{ matrix.slb_mode }}" \
+            --scenarios "S7" \
+            --node-timeout-ms "${{ inputs.node_timeout_ms || '5000' }}" \
+            --output-dir "results/ctrl-${{ matrix.redis_version }}-${{ matrix.slb_mode }}"
+
+      - name: Upload control results and logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: "control-${{ matrix.redis_version }}-${{ matrix.slb_mode }}"
+          path: |
+            results/ctrl-${{ matrix.redis_version }}-${{ matrix.slb_mode }}/result.json
+            results/ctrl-${{ matrix.redis_version }}-${{ matrix.slb_mode }}/summary.md
+            results/ctrl-${{ matrix.redis_version }}-${{ matrix.slb_mode }}/logs/
+          retention-days: 14
+
+  summarize:
+    name: "Cross-Version Summary"
+    needs: [slb-repro, control-group]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download all job artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: downloaded-artifacts
+
+      - name: Generate unified comparison table
+        run: |
+          python3 scripts/summarize_results.py \
+            --input-dir downloaded-artifacts \
+            --output-md summary-all.md
+
+      - name: Upload unified summary
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: cross-version-summary
+          path: summary-all.md
+          retention-days: 30

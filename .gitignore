@@ -1,0 +1,11 @@
+__pycache__/
+*.py[cod]
+.ruff_cache/
+.venv/
+artifacts/
+work/
+results/
+*.log
+*.rdb
+nodes-*.conf
+.DS_Store
