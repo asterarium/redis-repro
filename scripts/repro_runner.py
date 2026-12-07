@@ -341,15 +341,19 @@ class ReproHarness:
         spec = NODES[port]
         conf_dir, data_dir = self.write_redis_conf(scenario_dir, port, announce_ip=announce_ip)
         run_cmd(["docker", "rm", "-f", spec.container_name], check=False)
-        run_cmd(
+        cmd = [
+            "docker",
+            "run",
+            "-d",
+            "--name",
+            spec.container_name,
+            "--network",
+            f"container:{spec.host_name}",
+        ]
+        if hasattr(os, "getuid") and hasattr(os, "getgid"):
+            cmd.extend(["--user", f"{os.getuid()}:{os.getgid()}"])
+        cmd.extend(
             [
-                "docker",
-                "run",
-                "-d",
-                "--name",
-                spec.container_name,
-                "--network",
-                f"container:{spec.host_name}",
                 "-v",
                 f"{conf_dir}:/etc/redis:ro",
                 "-v",
@@ -358,9 +362,9 @@ class ReproHarness:
                 "redis-server",
                 self.redis_image,
                 "/etc/redis/redis.conf",
-            ],
-            timeout=30.0,
+            ]
         )
+        run_cmd(cmd, timeout=30.0)
 
     def stop_node(self, port: int, *, kill: bool = False) -> None:
         action = "kill" if kill else "stop"
@@ -607,7 +611,10 @@ class ReproHarness:
                 content = conf_file.read_text(encoding="utf-8")
                 for host_ip in HOSTS.values():
                     content = content.replace(f" {host_ip}:", f" {SLB_IP}:")
-                conf_file.write_text(content, encoding="utf-8")
+                tmp_file = conf_file.with_suffix(".conf.tmp")
+                tmp_file.write_text(content, encoding="utf-8")
+                os.chmod(tmp_file, 0o666)
+                tmp_file.replace(conf_file)
         for port in ALL_PORTS:
             self.start_existing_node(port)
         for port in ALL_PORTS:
