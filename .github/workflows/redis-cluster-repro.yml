@@ -29,8 +29,25 @@ permissions:
   contents: read
 
 jobs:
+  prepare:
+    name: "Prepare Matrix"
+    runs-on: ubuntu-latest
+    outputs:
+      slb_modes: ${{ steps.set-matrix.outputs.slb_modes }}
+    steps:
+      - name: Resolve SLB mode matrix
+        id: set-matrix
+        run: |
+          mode="${{ inputs.slb_modes || 'both' }}"
+          if [ "$mode" = "both" ]; then
+            echo 'slb_modes=["drop","rst"]' >> "$GITHUB_OUTPUT"
+          else
+            echo "slb_modes=[\"$mode\"]" >> "$GITHUB_OUTPUT"
+          fi
+
   slb-repro:
     name: "SLB ${{ matrix.slb_mode }} | Redis ${{ matrix.redis_version }}"
+    needs: prepare
     runs-on: ubuntu-latest
     timeout-minutes: 25
     strategy:
@@ -45,10 +62,7 @@ jobs:
           - "8.6-alpine"
           - "8.10-alpine"
           - "8.12-alpine"
-        slb_mode:
-          - "drop"
-          - "rst"
-    if: ${{ (inputs.slb_modes || 'both') == 'both' || inputs.slb_modes == matrix.slb_mode }}
+        slb_mode: ${{ fromJSON(needs.prepare.outputs.slb_modes) }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
